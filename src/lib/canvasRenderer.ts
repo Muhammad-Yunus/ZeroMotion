@@ -343,10 +343,16 @@ function getUniqueBullets(slide: SlideData, max = 4): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const b of slide.bullets) {
-    const k = normalizeCmp(b);
+    const trimmed = b.trim();
+    if (!trimmed) continue;
+    // Skip stray decorative badge digits or bare punctuation even on legacy imported records
+    if (/^#?\d{1,3}[.)]?$/.test(trimmed) || /^\d{1,3}\s*\/\s*\d{1,3}$/.test(trimmed) || !/[\p{L}\p{N}]/u.test(trimmed)) {
+      continue;
+    }
+    const k = normalizeCmp(trimmed);
     if (!k || k === titleKey || (subKey && k === subKey) || seen.has(k)) continue;
     seen.add(k);
-    out.push(b);
+    out.push(trimmed);
     if (out.length >= max) break;
   }
   return out;

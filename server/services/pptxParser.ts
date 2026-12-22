@@ -122,6 +122,56 @@ function normalizeZipPath(baseDir: string, target: string): string {
   return normalized;
 }
 
+function extractTextValue(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  if (typeof val === 'string' || typeof val === 'number') {
+    return decodeBasicXmlEntities(String(val));
+  }
+  if (Array.isArray(val)) {
+    return val.map(extractTextValue).join('');
+  }
+  if (typeof val === 'object') {
+    const obj = val as Record<string, unknown>;
+    if (obj['#text'] !== undefined) {
+      return decodeBasicXmlEntities(String(obj['#text']));
+    }
+  }
+  return '';
+}
+
+function cleanExtractedText(raw: string): string {
+  return raw
+    .replace(/\u00a0/g, ' ')
+    .replace(/\s+/g, ' ')
+    // Repair missing space around ampersands when words touch (e.g. "aktif &Alert" -> "aktif & Alert")
+    .replace(/([A-Za-z0-9])&([A-Za-z])/g, '$1 & $2')
+    .replace(/([A-Za-z0-9])\s+&([A-Za-z])/g, '$1 & $2')
+    .replace(/([A-Za-z])&\s+([A-Za-z])/g, '$1 & $2')
+    // Repair missing space after comma/semicolon between words (keeps numbers like 1,000 intact)
+    .replace(/([A-Za-z]),([A-Za-z])/g, '$1, $2')
+    .replace(/([A-Za-z0-9]);([A-Za-z])/g, '$1; $2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Filter out non-semantic decorative/chrome lines commonly authored as separate PowerPoint shapes:
+ * standalone step-badge numbers ("1", "2", "03", "#4"), page counters ("1 / 6"), or bare symbols.
+ */
+function isNoiseTextLine(text: string): boolean {
+  const clean = text.trim();
+  if (!clean) return true;
+  // Pure standalone digits / step badges / single bullet markers (e.g., "1", "02", "#3", "2.", "1)", "01 / 06")
+  if (/^#?\d{1,3}[.)]?$/.test(clean)) return true;
+  if (/^\d{1,3}\s*\/\s*\d{1,3}$/.test(clean)) return true;
+  if (/^(?:page|hal(?:aman)?|slide)\s*\d{1,3}(?:\s*\/\s*\d{1,3})?$/i.test(clean)) return true;
+  // Only punctuation / symbols / whitespace (no letters or digits)
+  if (!/[\p{L}\p{N}]/u.test(clean)) return true;
+  // Single non-alphanumeric-significant stray glyph
+  if (clean.length === 1 && !/[A-Za-z]/.test(clean)) return true;
+  return false;
+}
+
 function extractParagraphRuns(pNode: unknown): string {
   const parts: string[] = [];
   const walk = (node: unknown, depth: number) => {
@@ -133,19 +183,40 @@ function extractParagraphRuns(pNode: unknown): string {
     if (typeof node === 'object') {
       const obj = node as Record<string, unknown>;
       if (obj['a:t'] !== undefined) {
-        parts.push(decodeBasicXmlEntities(String(obj['a:t'])));
+        parts.push(extractTextValue(obj['a:t']));
         return;
       }
-      if ('a:br' in obj) {
+      const hasInlineBreak = 'a:br' in obj || 'a:tab' in obj;
+      if (hasInlineBreak && Array.isArray(obj['a:r'])) {
+        // fast-xml-parser groups repeated <a:r> tags separately from <a:tab/> / <a:br/>,
+        // so separate those runs with whitespace when neither boundary already has spacing.
+        obj['a:r'].forEach((run, idx) => {
+          const before = parts.length;
+          walk(run, depth + 1);
+          if (idx < (obj['a:r'] as unknown[]).length - 1 && parts.length > before) {
+            const last = parts[parts.length - 1];
+            if (last && !/\s$/.test(last)) parts.push(' ');
+          }
+        });
+        for (const [k, v] of Object.entries(obj)) {
+          if (!k.startsWith('@_') && k !== 'a:r' && k !== 'a:br' && k !== 'a:tab' && k !== 'a:rPr' && k !== 'a:pPr' && k !== 'a:endParaRPr') {
+            walk(v, depth + 1);
+          }
+        }
+        return;
+      }
+      if (hasInlineBreak) {
         parts.push(' ');
       }
       for (const [k, v] of Object.entries(obj)) {
-        if (!k.startsWith('@_')) walk(v, depth + 1);
+        if (!k.startsWith('@_') && k !== 'a:rPr' && k !== 'a:pPr' && k !== 'a:endParaRPr') {
+          walk(v, depth + 1);
+        }
       }
     }
   };
   walk(pNode, 0);
-  return parts.join('').replace(/\s+/g, ' ').trim();
+  return cleanExtractedText(parts.join(''));
 }
 
 function extractParagraphsFromNode(node: unknown, out: string[] = [], depth = 0): string[] {
@@ -171,39 +242,67 @@ function extractParagraphsFromNode(node: unknown, out: string[] = [], depth = 0)
   return out;
 }
 
+function getShapePosition(node: Record<string, any>, fallbackOrder: number): { x: number; y: number; order: number } {
+  const off =
+    node?.['p:spPr']?.['a:xfrm']?.['a:off'] ||
+    node?.['p:grpSpPr']?.['a:xfrm']?.['a:off'] ||
+    node?.['p:xfrm']?.['a:off'];
+  const x = Number(off?.['@_x']);
+  const y = Number(off?.['@_y']);
+  return {
+    x: Number.isFinite(x) ? x : 0,
+    y: Number.isFinite(y) ? y : fallbackOrder * 100000,
+    order: fallbackOrder,
+  };
+}
+
 /**
- * Extracts structured titles, body text, grouped shapes, and table cell content from slide XML.
+ * Extracts structured titles, subtitles, body text, grouped shapes, and table cell content
+ * from slide XML in visual reading order (top-to-bottom, left-to-right), skipping slide numbers,
+ * footers, dates, and decorative standalone badge digits.
  */
 function extractSlideContent(parsedSlide: Record<string, unknown>): {
   titleCandidates: string[];
+  subtitleCandidates: string[];
   bodyLines: string[];
 } {
   const titleCandidates: string[] = [];
-  const bodyLines: string[] = [];
+  const subtitleCandidates: string[] = [];
+  const positionedBody: Array<{ lines: string[]; x: number; y: number; order: number }> = [];
+  let orderCounter = 0;
 
   const spTree = (parsedSlide as any)?.['p:sld']?.['p:cSld']?.['p:spTree'];
   if (!spTree) {
     return {
       titleCandidates: [],
-      bodyLines: extractParagraphsFromNode(parsedSlide),
+      subtitleCandidates: [],
+      bodyLines: extractParagraphsFromNode(parsedSlide).filter((l) => !isNoiseTextLine(l)),
     };
   }
 
-  const walkTree = (container: Record<string, unknown>, depth: number) => {
+  const SKIP_PH_TYPES = new Set(['sldNum', 'ftr', 'dt', 'hdr']);
+
+  const walkTree = (container: Record<string, unknown>, depth: number, offsetX = 0, offsetY = 0) => {
     if (!container || depth > 16) return;
+
     // Standard shapes (p:sp)
     const shapes = container['p:sp'];
     const spList = Array.isArray(shapes) ? shapes : shapes ? [shapes] : [];
     for (const sp of spList as Array<Record<string, any>>) {
       const phType = String(sp?.['p:nvSpPr']?.['p:nvPr']?.['p:ph']?.['@_type'] ?? '');
+      if (SKIP_PH_TYPES.has(phType)) continue;
       const txBody = sp?.['p:txBody'];
       if (!txBody) continue;
-      const lines = extractParagraphsFromNode(txBody);
+      const lines = extractParagraphsFromNode(txBody).filter((l) => !isNoiseTextLine(l));
       if (lines.length === 0) continue;
+
       if (phType === 'title' || phType === 'ctrTitle') {
         titleCandidates.push(...lines);
+      } else if (phType === 'subTitle') {
+        subtitleCandidates.push(...lines);
       } else {
-        bodyLines.push(...lines);
+        const pos = getShapePosition(sp, orderCounter++);
+        positionedBody.push({ lines, x: offsetX + pos.x, y: offsetY + pos.y, order: pos.order });
       }
     }
 
@@ -213,28 +312,50 @@ function extractSlideContent(parsedSlide: Record<string, unknown>): {
     for (const gf of frameList as Array<Record<string, any>>) {
       const tbl = gf?.['a:graphic']?.['a:graphicData']?.['a:tbl'];
       if (!tbl) continue;
+      const pos = getShapePosition(gf, orderCounter++);
       const rows = Array.isArray(tbl['a:tr']) ? tbl['a:tr'] : tbl['a:tr'] ? [tbl['a:tr']] : [];
-      for (const row of rows.slice(0, 6)) {
+      const tblLines: string[] = [];
+      for (const row of rows.slice(0, 8)) {
         const cells = Array.isArray(row['a:tc']) ? row['a:tc'] : row['a:tc'] ? [row['a:tc']] : [];
         const vals = cells
-          .map((c: any) => extractParagraphsFromNode(c?.['a:txBody']).join(' ').trim())
+          .map((c: any) =>
+            extractParagraphsFromNode(c?.['a:txBody'])
+              .filter((l) => !isNoiseTextLine(l))
+              .join(' ')
+              .trim()
+          )
           .filter(Boolean);
         if (vals.length > 0) {
-          bodyLines.push(vals.join(' — '));
+          tblLines.push(vals.join(' — '));
         }
+      }
+      if (tblLines.length > 0) {
+        positionedBody.push({ lines: tblLines, x: offsetX + pos.x, y: offsetY + pos.y, order: pos.order });
       }
     }
 
-    // Grouped shapes (p:grpSp) recursively with depth guard
+    // Grouped shapes (p:grpSp) recursively with depth guard and accumulated coordinates
     const groups = container['p:grpSp'];
     const grpList = Array.isArray(groups) ? groups : groups ? [groups] : [];
-    for (const grp of grpList as Array<Record<string, unknown>>) {
-      walkTree(grp, depth + 1);
+    for (const grp of grpList as Array<Record<string, any>>) {
+      const gPos = getShapePosition(grp, orderCounter);
+      walkTree(grp, depth + 1, offsetX + gPos.x, offsetY + gPos.y);
     }
   };
 
   walkTree(spTree, 0);
-  return { titleCandidates, bodyLines };
+
+  // Sort shapes gently by visual row (~450,000 EMU ≈ 0.5in tolerance), then left-to-right
+  const ROW_BAND_EMU = 450_000;
+  positionedBody.sort((a, b) => {
+    const rowDiff = Math.round(a.y / ROW_BAND_EMU) - Math.round(b.y / ROW_BAND_EMU);
+    if (rowDiff !== 0) return rowDiff;
+    if (a.x !== b.x) return a.x - b.x;
+    return a.order - b.order;
+  });
+
+  const bodyLines = positionedBody.flatMap((entry) => entry.lines);
+  return { titleCandidates, subtitleCandidates, bodyLines };
 }
 
 function parseRelationships(relsXml: string | undefined, parser: XMLParser, baseDir: string) {
@@ -572,14 +693,14 @@ export async function parsePptxBuffer(buffer: Buffer, requestId?: string): Promi
         warnings.push(`Slide ${i + 1} is marked hidden in PowerPoint (still imported).`);
       }
 
-      const { titleCandidates, bodyLines } = extractSlideContent(parsed);
+      const { titleCandidates, subtitleCandidates, bodyLines } = extractSlideContent(parsed);
 
       const dedupe = (list: string[]) => {
         const seen = new Set<string>();
         const out: string[] = [];
         for (const item of list) {
           const clean = item.trim();
-          if (clean && clean.length < 320 && !seen.has(clean)) {
+          if (clean && !isNoiseTextLine(clean) && clean.length < 320 && !seen.has(clean)) {
             seen.add(clean);
             out.push(clean);
           }
@@ -588,13 +709,25 @@ export async function parsePptxBuffer(buffer: Buffer, requestId?: string): Promi
       };
 
       const cleanTitles = dedupe(titleCandidates);
-      const cleanBody = dedupe(bodyLines.filter((l) => !cleanTitles.includes(l)));
-      const allLines = [...cleanTitles, ...cleanBody];
+      const cleanSubtitles = dedupe(subtitleCandidates.filter((l) => !cleanTitles.includes(l)));
+      const cleanBody = dedupe(bodyLines.filter((l) => !cleanTitles.includes(l) && !cleanSubtitles.includes(l)));
+      const allLines = [...cleanTitles, ...cleanSubtitles, ...cleanBody];
 
-      const title = (cleanTitles[0] || cleanBody[0] || `Slide ${i + 1}`).slice(0, 90);
+      const title = (cleanTitles[0] || cleanSubtitles[0] || cleanBody[0] || `Slide ${i + 1}`).slice(0, 90);
       const remaining = allLines.filter((l) => l !== title);
-      const subtitle = remaining[0] || '';
-      const bullets = remaining.slice(0, 6);
+
+      // Prefer explicit PPTX subTitle placeholder. Only infer subtitle automatically on sparse slides (<= 2 lines)
+      // so Step 1 on multi-step process/list slides is never stolen away from bullets.
+      const explicitSubtitle = cleanSubtitles.find((l) => l !== title) || '';
+      let subtitle = explicitSubtitle;
+      if (!subtitle && remaining.length > 0 && remaining.length <= 2) {
+        const first = remaining[0];
+        const looksLikeNumberedPoint = /^0?\d+\s*[·.\-):]/.test(first);
+        if (!looksLikeNumberedPoint && first.length <= 72) {
+          subtitle = first;
+        }
+      }
+      const bullets = remaining.filter((l) => l !== subtitle).slice(0, 10);
       const rawText = allLines.join(' | ');
 
       // Parse slide relationships (images, charts, speaker notes) case-insensitively
