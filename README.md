@@ -36,21 +36,6 @@ Transform static PowerPoint (`.pptx`) decks into 60 FPS animated product launch 
 
 ---
 
-## 📸 Screenshots & Design Gallery
-
-<details>
-<summary><b>Click to expand additional screenshots & UI reference</b></summary>
-
-<br />
-
-| Earlier Storyboard Build | Original Design Mockup Reference |
-| :---: | :---: |
-| <img src="./docs/zeromotion-storyboard-v1.png" alt="ZeroMotion Earlier Build" width="440" /> | <img src="./docs/design-reference.jpg" alt="Original Design Reference" width="440" /> |
-
-</details>
-
----
-
 ## 📁 Project Structure
 
 ```text

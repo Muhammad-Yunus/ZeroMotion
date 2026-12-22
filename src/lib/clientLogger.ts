@@ -115,10 +115,21 @@ export function installGlobalErrorHandlers() {
 
   window.addEventListener('unhandledrejection', (ev) => {
     const reason = ev.reason;
+    const msg = reason instanceof Error ? reason.message : String(reason ?? 'Unhandled promise rejection');
+    const stack = reason instanceof Error ? (reason.stack ?? '') : '';
+
+    // Suppress Vite dev-client WebSocket noise when HMR is disabled in hosted preview iframes
+    if (
+      /WebSocket closed without opened/i.test(msg) ||
+      (/@vite\/client/.test(stack) && /WebSocket/i.test(msg))
+    ) {
+      ev.preventDefault();
+      return;
+    }
+
     const isAbort =
       (reason instanceof DOMException && reason.name === 'AbortError') ||
       (reason instanceof Error && reason.name === 'AbortError');
-    const msg = reason instanceof Error ? reason.message : String(reason ?? 'Unhandled promise rejection');
     if (isAbort) {
       ev.preventDefault();
       clientLogger.warn('promise', `Aborted async operation: ${msg}`, { error: reason });

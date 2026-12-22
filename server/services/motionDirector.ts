@@ -40,6 +40,9 @@ const TINT_POOL = ['#FDF2F8', '#F5F3FF', '#F0F9FF', '#EEF2FF', '#FAF5FF'];
 
 const GEMINI_TIMEOUT_MS = 22_000;
 const MAX_RETRIES = 2;
+const GEMINI_BILLING_COOLDOWN_MS = 10 * 60 * 1000;
+let geminiCooldownUntil = 0;
+let geminiCooldownReason = '';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -61,72 +64,108 @@ function isRetryableError(err: unknown): boolean {
   return /429|500|502|503|504|timeout|ETIMEDOUT|ECONNRESET|fetch failed/i.test(msg);
 }
 
-export function buildLocalMotionPlan(slides: ParsedPptxSlide[], bpm = 124): MotionDirectorResult {
-  const directed: DirectedSlidePlan[] = slides.map((slide, idx) => {
-    const lower = `${slide.title} ${slide.rawText}`.toLowerCase();
-    let sceneRole: SceneRole = 'architecture';
-    let motionType: MotionType = 'Bento Grid Bounce';
-    let transition: TransitionType = 'morph-fade';
-    let durationSec = 3.8;
-    let cameraTarget: CameraTarget = { zoom: 1.05, panX: 0, panY: 0, tiltX: 2, tiltY: -4 };
+function isBillingOrPermissionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : '';
+  return name === 'PermissionDeniedError' || /\b403\b|free tier is not available|billing/i.test(msg);
+}
 
-    if (idx === 0 || lower.includes('problem') || lower.includes('hook') || lower.includes('why')) {
+export function buildLocalMotionPlan(slides: ParsedPptxSlide[], bpm = 124): MotionDirectorResult {
+  const roleDefaults: Record<SceneRole, { motionType: MotionType; transition: TransitionType; durationSec: number; cameraTarget: CameraTarget }> = {
+    hook: {
+      motionType: 'Kinetic Typography',
+      transition: 'cross-zoom',
+      durationSec: 3.0,
+      cameraTarget: { zoom: 1.06, panX: 0, panY: -8, tiltX: 0, tiltY: 0 },
+    },
+    reveal: {
+      motionType: '3D Mockup Zoom',
+      transition: 'spring-slide',
+      durationSec: 4.2,
+      cameraTarget: { zoom: 1.1, panX: 10, panY: -4, tiltX: 4, tiltY: -6 },
+    },
+    architecture: {
+      motionType: 'Bento Grid Bounce',
+      transition: 'morph-fade',
+      durationSec: 4.0,
+      cameraTarget: { zoom: 1.05, panX: -6, panY: 2, tiltX: 2, tiltY: -3 },
+    },
+    metrics: {
+      motionType: 'Metric Pop-up',
+      transition: 'kinetic-wipe',
+      durationSec: 4.1,
+      cameraTarget: { zoom: 1.08, panX: 6, panY: 0, tiltX: -2, tiltY: -5 },
+    },
+    cta: {
+      motionType: 'Logo Reveal',
+      transition: 'cross-zoom',
+      durationSec: 3.8,
+      cameraTarget: { zoom: 1.03, panX: 0, panY: 0, tiltX: 0, tiltY: 0 },
+    },
+  };
+
+  let prevRole: SceneRole | null = null;
+  const directed: DirectedSlidePlan[] = slides.map((slide, idx) => {
+    const titleLower = slide.title.toLowerCase();
+    const lower = `${titleLower} ${slide.rawText.toLowerCase()}`;
+    const isFirst = idx === 0;
+    const isLast = idx === slides.length - 1 && slides.length > 1;
+
+    let sceneRole: SceneRole;
+    if (isFirst) {
       sceneRole = 'hook';
-      motionType = 'Kinetic Typography';
-      transition = 'cross-zoom';
-      durationSec = 3.0;
-      cameraTarget = { zoom: 1.06, panX: 0, panY: -8, tiltX: 0, tiltY: 0 };
+    } else if (isLast) {
+      sceneRole = 'cta';
     } else if (
-      (idx === slides.length - 1 && slides.length > 1) ||
-      lower.includes('thank') ||
-      lower.includes('get started') ||
-      lower.includes('contact') ||
-      lower.includes('q&a')
+      /architect|arsitektur|workflow|alur|skenario|pipeline|diagram|proses|flow|integrasi|topologi|sistem kerja|cara kerja/.test(titleLower) ||
+      /architect|arsitektur|skenario alur|workflow|pipeline/.test(lower)
     ) {
-      sceneRole = idx === slides.length - 1 ? 'cta' : 'reveal';
-      motionType = idx === slides.length - 1 ? 'Logo Reveal' : '3D Mockup Zoom';
-      transition = 'cross-zoom';
-      durationSec = 4.0;
-      cameraTarget = { zoom: 1.03, panX: 0, panY: 0, tiltX: 0, tiltY: 0 };
+      sceneRole = 'architecture';
     } else if (
-      slide.chartSeries ||
-      slide.metricValue ||
-      lower.includes('metric') ||
-      lower.includes('performance') ||
-      lower.includes('growth') ||
-      lower.includes('revenue') ||
-      lower.includes('kpi')
+      Boolean(slide.chartSeries) ||
+      Boolean(slide.metricValue) ||
+      /metric|metrik|performance|performa|growth|revenue|kpi|bukti|hasil|pengujian|uji|benchmark|keunggulan|dampak|statistik|dashboard|grafik|roi|efisiensi|real-?time/.test(titleLower)
     ) {
       sceneRole = 'metrics';
-      motionType = 'Metric Pop-up';
-      transition = 'kinetic-wipe';
-      durationSec = 4.2;
-      cameraTarget = { zoom: 1.08, panX: 6, panY: 0, tiltX: -2, tiltY: -5 };
-    } else if (slide.mediaUrl || idx === 1 || lower.includes('product') || lower.includes('reveal') || lower.includes('overview')) {
+    } else if (/problem|masalah|tantangan|hook|why|mengapa|latar belakang/.test(titleLower)) {
+      sceneRole = 'hook';
+    } else if (/product|produk|solusi|reveal|overview|demo|fitur|preview|mockup|showcase/.test(titleLower)) {
       sceneRole = 'reveal';
-      motionType = '3D Mockup Zoom';
-      transition = 'spring-slide';
-      durationSec = 4.3;
-      cameraTarget = { zoom: 1.1, panX: 10, panY: -4, tiltX: 4, tiltY: -6 };
+    } else {
+      // Rotate naturally across content layouts so decks never look monotonous
+      const cycle: SceneRole[] = ['reveal', 'architecture', 'metrics'];
+      sceneRole = cycle[(idx - 1) % cycle.length];
     }
+
+    // Prevent consecutive duplicate non-boundary layouts for visual rhythm
+    if (!isFirst && !isLast && sceneRole === prevRole) {
+      const alternates: SceneRole[] = ['architecture', 'metrics', 'reveal'];
+      sceneRole = alternates.find((r) => r !== prevRole) ?? 'architecture';
+    }
+    prevRole = sceneRole;
+
+    const preset = roleDefaults[sceneRole];
+    // Vary transition subtly on consecutive slides even if role cycles
+    const transitionPool: TransitionType[] = ['cross-zoom', 'spring-slide', 'morph-fade', 'kinetic-wipe'];
+    const transition = idx > 0 && idx % 2 === 1 ? transitionPool[idx % transitionPool.length] : preset.transition;
 
     return {
       index: idx,
       title: slide.title,
       sceneRole,
-      motionType,
-      durationSec,
+      motionType: preset.motionType,
+      durationSec: preset.durationSec,
       transition,
       backgroundTint: TINT_POOL[idx % TINT_POOL.length],
       highlightText: slide.title.split(' ').slice(0, 5).join(' '),
-      cameraTarget,
+      cameraTarget: preset.cameraTarget,
     };
   });
 
-  const beatCount = directed.length;
+  const uniqueRoles = new Set(directed.map((d) => d.sceneRole)).size;
   return {
     source: 'local',
-    summary: `Extracted ${slides.length} slide${slides.length === 1 ? '' : 's'}, applied local motion choreography across ${beatCount} scene${beatCount === 1 ? '' : 's'} at ${bpm} BPM. • Output: 1080p 60fps MP4`,
+    summary: `Extracted ${slides.length} slide${slides.length === 1 ? '' : 's'} with ${uniqueRoles} varied scene styles at ${bpm} BPM (local choreographer). • Output: 1080p 60fps MP4`,
     slides: directed,
   };
 }
@@ -142,8 +181,18 @@ export async function runAiMotionDirector(
     return {
       ...buildLocalMotionPlan(slides, bpm),
       warning: !apiKey || apiKey === 'MY_GEMINI_API_KEY'
-        ? 'GEMINI_API_KEY is not configured; used deterministic local motion choreography.'
+        ? 'GEMINI_API_KEY is not configured; used local motion choreography.'
         : undefined,
+    };
+  }
+
+  if (Date.now() < geminiCooldownUntil) {
+    logger.info('motion-director', 'Skipping Gemini call during billing/403 cooldown; using local choreographer', {
+      retryInSec: Math.round((geminiCooldownUntil - Date.now()) / 1000),
+    }, requestId);
+    return {
+      ...buildLocalMotionPlan(slides, bpm),
+      warning: `Gemini Motion Director unavailable (${geminiCooldownReason}). Applied local motion choreography.`,
     };
   }
 
@@ -280,6 +329,17 @@ export async function runAiMotionDirector(
       };
     } catch (err) {
       lastError = err;
+      if (isBillingOrPermissionError(err)) {
+        geminiCooldownUntil = Date.now() + GEMINI_BILLING_COOLDOWN_MS;
+        geminiCooldownReason = 'Gemini API billing tier is not enabled for this project (403)';
+        logger.info(
+          'motion-director',
+          'Gemini API returned 403 (billing unavailable); enabling 10m cooldown and falling back to local choreographer',
+          { durationMs: Date.now() - startedAt },
+          requestId
+        );
+        break;
+      }
       logger.warn(
         'motion-director',
         `Gemini request attempt ${attempt + 1} failed`,

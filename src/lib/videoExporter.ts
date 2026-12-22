@@ -2,9 +2,8 @@ import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
 import type { Project } from '../types/studio';
 import {
   ensureAllSlideImagesLoaded,
-  findActiveSlideAtTime,
   getLogicalDimensions,
-  renderStudioFrame,
+  renderStudioFrameAtTime,
 } from './canvasRenderer';
 import { clientLogger } from './clientLogger';
 
@@ -144,10 +143,7 @@ export async function exportProjectVideo(
           if (encoderError) throw encoderError;
 
           const t = frame / fps;
-          const active = findActiveSlideAtTime(project.slides, t);
-          if (active.slide) {
-            renderStudioFrame(ctx, width, height, project, active.slide, active.localTime, active.progress, t);
-          }
+          renderStudioFrameAtTime(ctx, width, height, project, t);
 
           // Backpressure guard so slower GPUs do not OOM queued VideoFrames
           while (encoder.encodeQueueSize > 6) {
@@ -273,10 +269,7 @@ export async function exportProjectVideo(
         }
         const elapsed = (performance.now() - startWall) / 1000;
         const clampedT = Math.min(durationSec, elapsed);
-        const active = findActiveSlideAtTime(project.slides, clampedT);
-        if (active.slide) {
-          renderStudioFrame(ctx, width, height, project, active.slide, active.localTime, active.progress, clampedT);
-        }
+        renderStudioFrameAtTime(ctx, width, height, project, clampedT);
         const frame = Math.min(totalFrames, Math.floor(clampedT * fps));
         onProgress({
           frame,

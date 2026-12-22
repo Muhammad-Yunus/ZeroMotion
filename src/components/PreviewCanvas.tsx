@@ -9,7 +9,7 @@ import type { Project } from '../types/studio';
 import {
   findActiveSlideAtTime,
   getLogicalDimensions,
-  renderStudioFrame,
+  renderStudioFrameAtTime,
   subscribeImageLoad,
 } from '../lib/canvasRenderer';
 
@@ -93,17 +93,8 @@ export function PreviewCanvas({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    renderStudioFrame(
-      ctx,
-      dims.width,
-      dims.height,
-      project,
-      active.slide,
-      active.localTime,
-      active.progress,
-      currentTime
-    );
-  }, [project, active.slide, active.localTime, active.progress, currentTime, dims.width, dims.height, imageTick]);
+    renderStudioFrameAtTime(ctx, dims.width, dims.height, project, currentTime);
+  }, [project, active.slide, currentTime, dims.width, dims.height, imageTick]);
 
   const fpsDisplay = isPlaying
     ? Math.max(1, Math.min(120, Math.round(measuredFps || 60)))
@@ -132,10 +123,10 @@ export function PreviewCanvas({
         </div>
       </div>
 
-      {/* Responsive live canvas area with seamless ambient gradient matching mockup */}
+      {/* Sleek cinema viewport matte so dark and light scenes frame cleanly with zero pale seam */}
       <div
         ref={containerRef}
-        className="flex-1 min-h-0 rounded-2xl overflow-hidden flex items-center justify-center relative border border-white/85 dark:border-slate-700/55 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.65)] bg-gradient-to-br from-[#F6DFEE] via-[#ECE6FC] to-[#D4EBFA] dark:from-slate-900 dark:via-purple-950/60 dark:to-slate-900"
+        className="flex-1 min-h-0 rounded-2xl overflow-hidden flex items-center justify-center relative bg-slate-950 border border-slate-800/70 dark:border-slate-700/60 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]"
       >
         <div
           className="relative flex items-center justify-center"
