@@ -1,0 +1,6 @@
+{
+  "name": "ZeroMotion — PPT to Animated Product Intro Studio",
+  "description": "Transform PowerPoint decks into animated product intro videos with AI motion direction, 3D mockups, beat-synced timelines, and local WebCodecs MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
